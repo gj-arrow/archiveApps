@@ -107,7 +107,7 @@ header.site.scrolled{background:rgba(13,17,36,.82);border-bottom-color:var(--lin
 .nav-links a.active{color:var(--text);background:var(--panel2);border-color:var(--line)}
 
 /* ===== 4. Hero ===== */
-.hero{padding:88px 0 36px}
+.hero{padding:44px 0 36px}
 .eyebrow{
   display:inline-flex;align-items:center;gap:9px;font-size:13px;font-weight:500;color:var(--muted);
   border:1px solid var(--line);border-radius:999px;padding:7px 14px;background:var(--panel);
@@ -370,18 +370,39 @@ footer a:hover{color:#fff}
 
 /* Богатый футер главной страницы */
 .site-footer{border-top:1px solid var(--line);margin-top:72px;padding:56px 0 36px;color:var(--muted);font-size:14px}
-.fgrid{display:grid;grid-template-columns:1.4fr 1fr 1fr;gap:40px}
+.fgrid{display:grid;grid-template-columns:1fr 1.6fr;gap:48px;align-items:start}
 .fbrand p{color:var(--muted2);max-width:34ch;margin:14px 0 0}
-.fcol b{
+.fsupport-block{margin-top:24px}
+.fsupport-block b{
+  display:block;font-size:13px;font-weight:600;letter-spacing:.08em;text-transform:uppercase;
+  color:var(--muted2);margin-bottom:10px;
+}
+.fsupport-block a{display:block;color:var(--muted);text-decoration:none;padding:4.5px 0;transition:color .2s}
+.fsupport-block a:hover{color:#fff}
+.fapps{text-align:right;justify-self:end;max-width:100%}
+.fapps > b{
   display:block;font-size:13px;font-weight:600;letter-spacing:.08em;text-transform:uppercase;
   color:var(--muted2);margin-bottom:14px;
 }
-.fcol a{display:block;color:var(--muted);text-decoration:none;padding:4.5px 0;transition:color .2s,transform .25s var(--ease)}
-.fcol a:hover{color:#fff;transform:translateX(3px)}
+/* Приложения облачками: сколько влезет в строку, остальное — переносом. */
+.fchips{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:8px}
+.fchips a{
+  font-size:13px;font-weight:500;color:#dfe4ff;border:1px solid var(--line);background:var(--panel);
+  padding:5.5px 11px;border-radius:999px;text-decoration:none;white-space:nowrap;
+  transition:border-color .25s,background .25s,color .2s;
+}
+.fchips a:hover{border-color:var(--line2);background:var(--panel2);color:#fff}
 .fbottom{
   display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;
   border-top:1px solid var(--line);margin-top:40px;padding-top:24px;color:var(--muted2);font-size:13px;
 }
+/* Самый низ футера: поддержка, политика и условия. */
+.flegal{
+  display:flex;justify-content:center;gap:10px 24px;flex-wrap:wrap;
+  border-top:1px solid var(--line);margin-top:18px;padding-top:18px;font-size:13px;
+}
+.flegal a{color:var(--muted2)}
+.flegal a:hover{color:#fff}
 
 /* ===== 10. Язык RU/EN и поддержка ===== */
 /* Видимость по языку решает CSS от <html lang>: без скрипта виден русский. */
@@ -402,6 +423,8 @@ html[lang="en"] [data-lang="ru"]{display:none !important}
   color:#0a0d1a;background:linear-gradient(135deg,#c3b8ff,var(--sky));
   box-shadow:0 4px 14px -4px rgba(124,108,255,.5);
 }
+/* Если в шапке нет ссылок (главная), переключатель языка прижимаем вправо. */
+.nav > .logo + .lang-switch{margin-left:auto}
 
 .support-form{display:grid;gap:16px;max-width:640px}
 .support-form label{display:grid;gap:7px;font-size:14px;color:var(--muted)}
@@ -447,7 +470,7 @@ html[lang="en"] [data-lang="ru"]{display:none !important}
   .nav-links a{flex:0 0 auto;min-height:44px;display:flex;align-items:center;justify-content:center;text-align:center;padding:10px 14px;font-size:13px;white-space:nowrap;border-radius:99px}
   .lang-switch{position:absolute;top:14px;right:18px;margin:0}
 
-  .hero{padding:44px 0 24px}
+  .hero{padding:4px 0 24px}
   h1{font-size:clamp(30px,8.4vw,38px)}
   .lead{font-size:15.5px}
   .hero-cta{margin-top:26px}
@@ -489,6 +512,9 @@ html[lang="en"] [data-lang="ru"]{display:none !important}
   footer{padding:24px 0 34px;font-size:13px;line-height:1.9}
   .site-footer{padding:40px 0 28px;margin-top:48px}
   .fgrid{grid-template-columns:1fr;gap:28px}
+  .fapps{text-align:left;justify-self:start}
+  .fchips{justify-content:flex-start}
+  .flegal{justify-content:flex-start;gap:10px 18px}
   .support-form .btn{width:100%}
 }
 @media (max-width:425px){
