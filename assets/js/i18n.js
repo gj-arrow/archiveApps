@@ -20,9 +20,34 @@
     return 'ru';
   }
 
+  // Ссылки на App Store: при EN-языке сайта они должны вести на англоязычную
+  // страницу магазина. Apple принимает в адресе сегмент витрины /en/ и сам
+  // перебрасывает на US-витрину с английским названием приложения, поэтому
+  // меняем код витрины (ru/by/us/...) на en и параметр языка l на en.
+  // Исходный адрес запоминаем в data-атрибуте, чтобы возврат на RU
+  // восстанавливал его точно, без накопления замен.
+  function syncStoreLinks(lang) {
+    var links = document.querySelectorAll('a[href*="apps.apple.com"]');
+    for (var i = 0; i < links.length; i++) {
+      var a = links[i];
+      var base = a.getAttribute('data-href-ru');
+      if (base === null) {
+        base = a.getAttribute('href');
+        if (base) a.setAttribute('data-href-ru', base);
+      }
+      if (!base) continue;
+      a.setAttribute('href', lang === 'en'
+        ? base
+            .replace(/(apps\.apple\.com\/)[a-z]{2}\//, '$1en/')
+            .replace(/([?&]l=)[^&#]*/, '$1en')
+        : base);
+    }
+  }
+
   function apply(lang) {
     current = lang === 'en' ? 'en' : 'ru';
     document.documentElement.lang = current;
+    syncStoreLinks(current);
     if (document.body) {
       var t = document.body.getAttribute('data-title-' + current);
       if (t) document.title = t;
