@@ -2,22 +2,49 @@
 //
 // Механика: тексты обоих языков лежат в разметке рядом (data-lang="ru" /
 // data-lang="en"), а видимость решает CSS от <html lang>. Этот скрипт не
-// переписывает тексты, а только меняет lang и запоминает выбор. Без JS
-// страница остаётся на русском — это её обычное состояние в файле.
+// переписывает тексты, а только меняет lang, запоминает выбор и отражает его
+// в адресе (?lang=en) — так ссылку на английскую версию можно переслать.
+// Без JS страница остаётся на русском — это её обычное состояние в файле.
 (function () {
   'use strict';
   var KEY = 'actl-lang';
   var current = 'ru';
 
+  // Язык можно передать ссылкой: ?lang=en. Такой адрес можно отправить другому
+  // человеку — страница откроется сразу на нужном языке. Параметр из адреса
+  // сильнее сохранённого выбора: ссылка должна работать на чужом устройстве.
+  function urlLang() {
+    var m = location.search.match(/[?&]lang=(ru|en)(?:&|#|$)/);
+    return m ? m[1] : '';
+  }
+
   function detect() {
-    // По умолчанию — русский; EN остаётся только за явным выбором пользователя
-    // (сохранённое значение в localStorage). Язык браузера не учитываем:
-    // страница всегда открывается на русском.
+    // Русский — язык по умолчанию; EN включается явно: параметром в ссылке
+    // или сохранённым выбором. Язык браузера не учитываем — страница всегда
+    // открывается на русском, если не сказано иное.
+    var fromUrl = urlLang();
+    if (fromUrl) {
+      try { localStorage.setItem(KEY, fromUrl); } catch (e) {}
+      return fromUrl;
+    }
     try {
       var saved = localStorage.getItem(KEY);
       if (saved === 'ru' || saved === 'en') return saved;
     } catch (e) {}
     return 'ru';
+  }
+
+  // Держим язык в адресной строке: у EN — ?lang=en, у RU параметр убираем
+  // (русский и так по умолчанию). replaceState меняет адрес без новой записи
+  // в истории, поэтому кнопка «назад» ведёт себя как раньше, а скопированная
+  // ссылка всегда открывает тот же язык, что был на экране.
+  function syncUrl(lang) {
+    try {
+      var u = new URL(location.href);
+      if (lang === 'en') u.searchParams.set('lang', 'en');
+      else u.searchParams.delete('lang');
+      history.replaceState(null, '', u.href);
+    } catch (e) {}
   }
 
   // Ссылки на App Store: при EN-языке сайта они должны вести на англоязычную
@@ -47,6 +74,7 @@
   function apply(lang) {
     current = lang === 'en' ? 'en' : 'ru';
     document.documentElement.lang = current;
+    syncUrl(current);
     syncStoreLinks(current);
     if (document.body) {
       var t = document.body.getAttribute('data-title-' + current);

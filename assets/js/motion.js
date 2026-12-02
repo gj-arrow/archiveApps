@@ -61,6 +61,9 @@
       for (var i = 0; i < items.length; i++) items[i].classList.add('in');
       return;
     }
+    // threshold: 0, а не доля площади. У длинных документов (политики, условия)
+    // высота в разы больше экрана, поэтому порог 0.08 недостижим: блок навсегда
+    // оставался с opacity: 0, и страница выглядела пустой.
     var io = new IntersectionObserver(function (entries) {
       for (var j = 0; j < entries.length; j++) {
         if (entries[j].isIntersecting) {
@@ -68,7 +71,7 @@
           io.unobserve(entries[j].target);
         }
       }
-    }, { rootMargin: '0px 0px -8% 0px', threshold: 0.08 });
+    }, { rootMargin: '0px 0px -8% 0px', threshold: 0 });
     for (var i = 0; i < items.length; i++) io.observe(items[i]);
   }
 
