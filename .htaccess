@@ -24,7 +24,18 @@
   # (долгий тап по «Распознать»): только локалка, без фолбэка.
   RewriteRule ^ai/v1/chat/completions$ proxy.php [L]
   RewriteRule ^ai/local/v1/chat/completions$ proxy.php [L]
+  # ASR-сервер «Речевого сада» (GigaAM на ПК владельца) и датасет.
+  # Проксируются в local-туннель (aislave.win -> LiteLLM -> FastAPI).
+  RewriteRule ^ai/v1/audio/transcriptions$ proxy.php [L]
+  RewriteRule ^ai/v1/audio/health$ proxy.php [L]
+  RewriteRule ^ai/v1/sync$ proxy.php [L]
+  RewriteRule ^ai/v1/dataset/clip$ proxy.php [L]
+  RewriteRule ^ai/v1/dataset/delete$ proxy.php [L]
   RewriteRule ^ai/ - [R=404,L]
+  # Лог прокси и его ротация наружу не отдаются. Дополнительно каталог закрыт
+  # logs/.htaccess; правило здесь — страховка на случай, если тот файл не
+  # доехал при выкладке.
+  RewriteRule ^logs(/|$) - [R=404,L]
 </IfModule>
 
 # ai-config.php отдавать нельзя. Блок завёрнут в <IfModule> по модулю

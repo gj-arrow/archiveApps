@@ -1,0 +1,14 @@
+# Сюда proxy.php пишет журнал обращений (ai-proxy.log и его ротацию .1).
+# Наружу каталог не отдаётся. Блоки обёрнуты в <IfModule> по той же причине,
+# что и в корневом .htaccess: неизвестная директива на части шэред-хостингов
+# роняет весь сайт в 500. Корневой .htaccess дополнительно закрывает ^logs/
+# правилом RewriteRule — на случай, если этот файл не доехал при выкладке.
+<IfModule mod_authz_core.c>
+  Require all denied
+</IfModule>
+<IfModule !mod_authz_core.c>
+  <IfModule mod_access_compat.c>
+    Order allow,deny
+    Deny from all
+  </IfModule>
+</IfModule>

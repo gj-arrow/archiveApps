@@ -15,6 +15,11 @@ diag.php
 docs/
 *.apk
 
+# Лог ИИ-прокси: создаётся на сервере, в историю не попадает. Каталог и его
+# .htaccess в историю идут, сами файлы логов — нет.
+logs/*
+!logs/.htaccess
+
 # Playwright / build / OS junk
 .playwright-cli/
 output/

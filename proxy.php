@@ -13,6 +13,228 @@
 // все warning'и исчезают без следа — разбор «почему 503» превращается в гадание.
 @ini_set('display_errors', '0');
 @ini_set('log_errors', '1');
+$GLOBALS['ai_proxy_started'] = microtime(true);
+
+// Отдельный лог прокси. Раньше все записи уходили в общий error_log хостинга
+// вперемешку с чужими ошибками сайта, и по ним нельзя было быстро увидеть
+// картину запроса: что пришло, какие апстримы ответили и чем всё кончилось.
+// Теперь каждый запрос пишется в logs/ai-proxy.log (каталог закрыт от HTTP
+// через logs/.htaccess и правилом в корневом .htaccess). Лог в .gitignore.
+define('AI_PROXY_LOG_FILE', __DIR__ . '/logs/ai-proxy.log');
+// После 5 МБ текущий лог уходит в ai-proxy.log.1 (хранится одна копия),
+// чтобы файл не рос бесконечно на шэред-хостинге.
+define('AI_PROXY_LOG_MAX_BYTES', 5242880);
+
+// Идентификатор запроса для связывания строк одного обращения. Статическая
+// переменная живёт в пределах одного запроса PHP (web SAPI запускает новый
+// процесс/контекст на каждый запрос), поэтому у одновременных обращений id разные.
+function proxy_request_id() {
+    static $id = '';
+    if ($id === '') {
+        $id = substr(sha1(uniqid((string)microtime(true), true)), 0, 8);
+    }
+    return $id;
+}
+
+// Одно значение для строки лога: без переводов строк, пробелов и управляющих
+// символов, с обрезкой. Так запись остаётся одной строкой key=value даже
+// если текст ошибки апстрима содержит многострочный ответ.
+function proxy_log_clean($value, $limit = 240) {
+    $value = (string)$value;
+    // Маскируем всё, что похоже на ключ провайдера: апстримы любят печатать
+    // в тексте ошибки «Incorrect API key provided: sk-…***…». В лог ключ,
+    // даже маскированный, попадать не должен.
+    $redacted = preg_replace('/(?:oc_)?sk[-_][^\s"\'<>]{4,}/', '[key]', $value);
+    if (is_string($redacted)) {
+        $value = $redacted;
+    }
+    $clean = preg_replace('/[\x00-\x1F\x7F\s]+/', '_', $value);
+    if (!is_string($clean) || $clean === '') {
+        return '-';
+    }
+    if (strlen($clean) > $limit) {
+        $clean = substr($clean, 0, $limit) . '...';
+    }
+    return $clean;
+}
+
+// Дополнительные поля итоговой строки done (engine, task, error и т.п.).
+function proxy_log_meta($key, $value) {
+    if (!isset($GLOBALS['ai_proxy_meta']) || !is_array($GLOBALS['ai_proxy_meta'])) {
+        $GLOBALS['ai_proxy_meta'] = array();
+    }
+    $GLOBALS['ai_proxy_meta'][(string)$key] = proxy_log_clean($value);
+}
+
+// Сброс полей прошлой попытки перед следующей: иначе ошибка первого маршрута
+// осталась бы в итоговой строке done даже после успеха второго.
+function proxy_log_unset(array $keys) {
+    if (!isset($GLOBALS['ai_proxy_meta']) || !is_array($GLOBALS['ai_proxy_meta'])) {
+        return;
+    }
+    foreach ($keys as $key) {
+        unset($GLOBALS['ai_proxy_meta'][(string)$key]);
+    }
+}
+
+/**
+ * Короткая выжимка ошибки из тела апстрима: код, тип и сообщение провайдера.
+ *
+ * Нужна, чтобы по логу было видно, чем именно ответил апстрим (429 rate limit,
+ * provider_unavailable, invalid model), а не только голый статус. Тело целиком
+ * и успешный текст ответа в лог не попадают: политика обещает, что журналы не
+ * содержат текстов. Значение обрезается и чистится от переводов строк.
+ */
+function proxy_body_error_summary($body) {
+    if (!is_string($body) || trim($body) === '') {
+        return '';
+    }
+    $decoded = json_decode($body, true);
+    if (!is_array($decoded)) {
+        // Не-JSON (HTML-страница шлюза, текст ошибки прокси): берём только
+        // начало, без тегов. Ключи вычищает proxy_log_clean.
+        $text = trim(strip_tags(substr($body, 0, 400)));
+        if ($text === '') {
+            return '';
+        }
+        return 'err_raw=' . proxy_log_clean($text, 160);
+    }
+    $parts = array();
+    $err = isset($decoded['error']) ? $decoded['error'] : null;
+    if (is_array($err)) {
+        if (isset($err['code']) && (is_string($err['code']) || is_numeric($err['code']))) {
+            $parts[] = 'err_code=' . proxy_log_clean($err['code'], 60);
+        }
+        if (isset($err['metadata']['error_type']) && is_string($err['metadata']['error_type'])) {
+            $parts[] = 'err_type=' . proxy_log_clean($err['metadata']['error_type'], 80);
+        } elseif (isset($err['type']) && is_string($err['type'])) {
+            $parts[] = 'err_type=' . proxy_log_clean($err['type'], 80);
+        }
+        if (isset($err['message']) && is_string($err['message'])) {
+            $parts[] = 'err_msg=' . proxy_log_clean($err['message'], 160);
+        }
+    } elseif (is_string($err) && $err !== '') {
+        $parts[] = 'err_msg=' . proxy_log_clean($err, 160);
+    }
+    if (empty($parts)) {
+        if (isset($decoded['detail']) && (is_string($decoded['detail']) || is_array($decoded['detail']))) {
+            $detail = is_string($decoded['detail']) ? $decoded['detail'] : json_encode($decoded['detail'], JSON_UNESCAPED_UNICODE);
+            $parts[] = 'detail=' . proxy_log_clean($detail, 160);
+        } elseif (isset($decoded['message']) && is_string($decoded['message'])) {
+            $parts[] = 'msg=' . proxy_log_clean($decoded['message'], 160);
+        }
+    }
+    return implode(' ', $parts);
+}
+
+// Путь для лога: только безопасные символы, без управляющих и кавычек.
+// Иначе клиент мог бы дописать в файл свою строку через REQUEST_URI.
+function proxy_clean_path($path) {
+    if (!is_string($path)) {
+        return '';
+    }
+    return preg_replace('/[^0-9A-Za-z._\/-]/', '', $path);
+}
+
+/**
+ * Готовит каталог и файл лога до первого обращения к конфигу.
+ *
+ * error_log тоже переводим сюда: тогда PHP-предупреждения и фатальные ошибки
+ * этого запроса попадают в тот же файл, а не в общий лог хостинга. Если
+ * каталог недоступен для записи, оставляем штатный error_log как есть:
+ * прокси из-за логов падать не должен.
+ */
+function proxy_log_init() {
+    $dir = dirname(AI_PROXY_LOG_FILE);
+    if (!is_dir($dir)) {
+        @mkdir($dir, 0700, true);
+    }
+    if (is_file(AI_PROXY_LOG_FILE) && @filesize(AI_PROXY_LOG_FILE) > AI_PROXY_LOG_MAX_BYTES) {
+        @unlink(AI_PROXY_LOG_FILE . '.1');
+        @rename(AI_PROXY_LOG_FILE, AI_PROXY_LOG_FILE . '.1');
+    }
+    if (!is_file(AI_PROXY_LOG_FILE)) {
+        // Создаём файл заранее, чтобы выставить права до первой записи:
+        // лог не содержит текстов и ключей, но IP в нём хэширован, и лишние
+        // читатели на шэред-хостинге ему ни к чему.
+        $created = @fopen(AI_PROXY_LOG_FILE, 'a');
+        if ($created !== false) {
+            @fclose($created);
+            @chmod(AI_PROXY_LOG_FILE, 0600);
+        }
+    }
+    $writable = (is_file(AI_PROXY_LOG_FILE) && is_writable(AI_PROXY_LOG_FILE))
+        || (!is_file(AI_PROXY_LOG_FILE) && is_dir($dir) && is_writable($dir));
+    if ($writable) {
+        @ini_set('error_log', AI_PROXY_LOG_FILE);
+    }
+}
+
+/**
+ * Единственная точка записи в лог прокси.
+ *
+ * Одна запись — одна строка: переводы строк внутри сообщения заменяются
+ * пробелом, иначе текст ошибки апстрима или клиентский путь мог бы подделать
+ * строку лога. Если файл не пишется (права, диск), строка уходит в штатный
+ * error_log, а не теряется.
+ */
+function proxy_log($message) {
+    $line = '[' . date('Y-m-d H:i:s') . '] [' . proxy_request_id() . '] '
+        . preg_replace('/[\r\n]+/', ' ', (string)$message) . "\n";
+    $written = @file_put_contents(AI_PROXY_LOG_FILE, $line, FILE_APPEND | LOCK_EX);
+    if ($written === false) {
+        @error_log('ai_proxy log_fallback ' . trim($line));
+    }
+}
+
+/**
+ * Итог каждого обращения: даже если ветка вышла через respond_json или exit,
+ * shutdown-обработчик добавит строку done со статусом и длительностью.
+ * Фатальную ошибку PHP тоже фиксируем — иначе при пустом 500 непонятно,
+ * что именно упало.
+ */
+function proxy_log_shutdown() {
+    $method = '';
+    if (isset($_SERVER['REQUEST_METHOD'])) {
+        $method = strtoupper(preg_replace('/[^A-Za-z]/', '', (string)$_SERVER['REQUEST_METHOD']));
+    }
+    $path = '';
+    if (isset($_SERVER['REQUEST_URI'])) {
+        $parsed = parse_url((string)$_SERVER['REQUEST_URI'], PHP_URL_PATH);
+        $path = proxy_clean_path(is_string($parsed) ? $parsed : '');
+    }
+    $status = (int)http_response_code();
+    if ($status <= 0) {
+        $status = 200;
+    }
+    $ms = 0;
+    if (isset($GLOBALS['ai_proxy_started'])) {
+        $ms = (int)round((microtime(true) - (float)$GLOBALS['ai_proxy_started']) * 1000);
+    }
+    $extra = '';
+    $last = error_get_last();
+    if (is_array($last) && isset($last['type'])
+        && in_array($last['type'], array(E_ERROR, E_PARSE, E_CORE_ERROR, E_COMPILE_ERROR, E_USER_ERROR), true)) {
+        $msg = isset($last['message']) ? (string)$last['message'] : 'fatal';
+        $extra .= ' fatal=' . proxy_log_clean($msg, 300);
+    }
+    if (isset($GLOBALS['ai_proxy_meta']) && is_array($GLOBALS['ai_proxy_meta'])) {
+        foreach ($GLOBALS['ai_proxy_meta'] as $key => $value) {
+            $extra .= ' ' . $key . '=' . ((string)$value === '' ? '-' : (string)$value);
+        }
+    }
+    proxy_log(sprintf(
+        'done method=%s path=%s status=%d ms=%d%s',
+        $method === '' ? '-' : $method,
+        $path === '' ? '-' : $path,
+        $status,
+        $ms,
+        $extra
+    ));
+}
+
+proxy_log_init();
+register_shutdown_function('proxy_log_shutdown');
 
 define('AI_PROXY_CONFIG', require __DIR__ . '/ai-config.php');
 
@@ -32,8 +254,10 @@ const CONNECT_TIMEOUT = 8;
 // Числа держатся в паре с потолком RecognitionService.overallTimeout:
 // сумма ENGINE_TIMEOUT (13+43+13 = 69) + запас 11 с = 80. Поднять одно молча
 // нельзя — приложение срежет ответ раньше, чем прокси его отдаст.
+// Текстовая задача (task=text): openrouter получает 30 с (TEXT_OPENROUTER_TIMEOUT) —
+// ровно потолок клиента (CallAnalyzer.timeout), чтобы не менять его код.
 // Делёж route_timeout на боевые движки больше не действует: build_routes()
-// везёт 'budget' => engine_timeout($engine) в каждом маршруте, и именно
+// везёт 'budget' => engine_timeout($engine, $task) в каждом маршруте, и именно
 // его CURLOPT_TIMEOUT и берёт. Поэтому цепочка моделей внутри одного
 // движка (models[] в ai-config.php) даёт полный бюджет каждой попытке, и
 // добавлять модели можно без ущерба для первой - как и сделано в 2026-10.
@@ -43,6 +267,10 @@ const CONNECT_TIMEOUT = 8;
 // как 400 и паузу не ставит - такие попытки дешёвые. Длинная цепочка
 // опасна только если залипает на каждом маршруте по полному бюджету.
 const ENGINE_TIMEOUT = array('local' => 13, 'opencode' => 43, 'openrouter' => 13);
+// Бюджет openrouter для текстовой задачи (task=text): на длинных расшифровках
+// бесплатные модели не укладываются в 13 с распознавания, но должны влезать
+// в клиентский таймаут 30 с без правок приложения.
+const TEXT_OPENROUTER_TIMEOUT = 30;
 // Запасной список бесплатных диалоговых моделей openrouter для текстовой
 // задачи (флаг task=text в теле запроса, см. provider_models). Диалоговому
 // приложению хватит :free, распознаванию нужны зрячие модели из 'models'.
@@ -105,13 +333,15 @@ function respond_json($status, array $body) {
 // тела и заголовки не пишутся. Путь чистится от непечатаемых символов, иначе
 // клиент дописал бы в лог свою строку.
 function log_reject($engine, $path, $status, $error) {
-    $clean_path = preg_replace('/[^0-9A-Za-z._\/-]/', '', (string)$path);
-    error_log(sprintf(
-        'ai_proxy reject engine=%s path=%s status=%d reason=%s',
+    $clean_path = proxy_clean_path((string)$path);
+    proxy_log_meta('engine', ((string)$engine === '') ? '-' : (string)$engine);
+    proxy_log_meta('error', (string)$error);
+    proxy_log(sprintf(
+        'reject engine=%s path=%s status=%d reason=%s',
         ((string)$engine === '') ? '-' : (string)$engine,
         ($clean_path === '') ? '-' : $clean_path,
         (int)$status,
-        $error
+        preg_replace('/[\r\n]+/', ' ', (string)$error)
     ));
 }
 
@@ -331,8 +561,9 @@ function engine_config($engine) {
         }
     }
     if (!empty($missing)) {
-        error_log(sprintf(
-            'ai_proxy config_invalid engine=%s missing=%s',
+        proxy_log_meta('error', 'config_invalid');
+        proxy_log(sprintf(
+            'config_invalid engine=%s missing=%s',
             $engine,
             implode(',', $missing)
         ));
@@ -379,7 +610,7 @@ function build_routes($engine, $task) {
     // Недоступный движок не строит маршрутов вообще: цепочка идёт дальше,
     // не тратя ни секунды на сеть.
     if (engine_inactive($engine)) {
-        error_log(sprintf('ai_proxy engine_inactive engine=%s', $engine));
+        proxy_log(sprintf('engine_inactive engine=%s', $engine));
         return array();
     }
     $config = engine_config($engine);
@@ -445,8 +676,8 @@ function build_routes($engine, $task) {
         // первый упавший не вычеркивается, цепочку до конца перебирают.
         if ($cooling && count($providers) === 1) {
             $skippedCooling++;
-            error_log(sprintf(
-                'ai_proxy provider_cooling_skip engine=%s host=%s cooldown=%d',
+            proxy_log(sprintf(
+                'provider_cooling_skip engine=%s host=%s cooldown=%d',
                 $engine,
                 $host,
                 PROVIDER_COOLDOWN
@@ -473,7 +704,7 @@ function build_routes($engine, $task) {
                 // Свой бюджет маршрута вместо дележа route_timeout: два
                 // маршрута в цепочке не должны делить 28 с пополам, от этого
                 // opencode historically срезался на 12 с при живых 20-26.
-                'budget' => (int)engine_timeout($engine),
+                'budget' => (int)engine_timeout($engine, $task),
             );
         }
     }
@@ -507,9 +738,9 @@ function build_routes($engine, $task) {
                 'num_ctx' => isset($first['num_ctx']) && $first['num_ctx'] !== ''
                     ? (int)$first['num_ctx']
                     : null,
-                'budget' => (int)engine_timeout($engine),
+                'budget' => (int)engine_timeout($engine, $task),
             );
-            error_log('ai_proxy all_providers_cooling forced_probe host=' . $host);
+            proxy_log('all_providers_cooling forced_probe host=' . $host);
         }
     }
     return $routes;
@@ -552,7 +783,10 @@ function route_timeout($attempt, $total) {
  * Бюджет движка с одним маршрутом. Неизвестный движок — полный
  * UPSTREAM_TIMEOUT: лучше лишний шанс, чем ложное «всё недоступно».
  */
-function engine_timeout($engine) {
+function engine_timeout($engine, $task = 'image') {
+    if ((string)$task === 'text' && (string)$engine === 'openrouter') {
+        return (int)TEXT_OPENROUTER_TIMEOUT;
+    }
     if (isset(ENGINE_TIMEOUT[$engine])) {
         return (int)ENGINE_TIMEOUT[$engine];
     }
@@ -643,7 +877,7 @@ function upstream_chat_completions_url($base) {
 function rate_limited($ip, $token) {
     $dir = rtrim(sys_get_temp_dir(), '/\\') . '/garant-ai-rate-' . $token;
     if (!is_dir($dir) && !@mkdir($dir, 0700, true) && !is_dir($dir)) {
-        error_log('ai_proxy rate_limit_unavailable reason=mkdir');
+        proxy_log('rate_limit_unavailable reason=mkdir');
         return false;
     }
     $file = $dir . '/' . substr(sha1($ip), 0, 16) . '.json';
@@ -655,12 +889,12 @@ function rate_limited($ip, $token) {
     // не обрезает существующий, поэтому исчезает и гонка на создании.
     $fh = @fopen($file, 'c+');
     if ($fh === false) {
-        error_log('ai_proxy rate_limit_unavailable reason=fopen');
+        proxy_log('rate_limit_unavailable reason=fopen');
         return false;
     }
     if (!@flock($fh, LOCK_EX)) {
         fclose($fh);
-        error_log('ai_proxy rate_limit_unavailable reason=flock');
+        proxy_log('rate_limit_unavailable reason=flock');
         return false;
     }
     // Уборка мусора — под той же блокировкой и до чтения состояния, но уже после
@@ -693,7 +927,7 @@ function rate_limited($ip, $token) {
         // Частичная запись оставляет битое состояние, но блокировать нельзя:
         // ложный 429 хуже пропуска. Дальше json_decode вернёт не-массив и счётчик
         // начнёт окно заново.
-        error_log('ai_proxy rate_limit_unavailable reason=write');
+        proxy_log('rate_limit_unavailable reason=write');
     }
     flock($fh, LOCK_UN);
     fclose($fh);
@@ -813,6 +1047,7 @@ if ($path === '/ai/healthz') {
         log_reject('healthz', $path, 405, 'method_not_allowed');
         respond_json(405, array('error' => 'method_not_allowed'));
     }
+    proxy_log_meta('engine', 'healthz');
     header('Content-Type: text/plain; charset=utf-8');
     echo "ok\n";
     exit;
@@ -836,9 +1071,198 @@ if ($path === '/ai/local-alive') {
     }
     $stored = local_mark_alive();
     if (!$stored) {
-        error_log('ai_proxy local_alive_write_failed');
+        proxy_log('local_alive_write_failed');
     }
+    proxy_log_meta('engine', 'local');
     respond_json(200, array('alive' => true, 'ttl' => LOCAL_ALIVE_TTL));
+}
+
+/* ---------- ASR-сервер «Речевого сада» и датасет (GigaAM на ПК) ---------- */
+
+// Пути, которые приложение «Речевой сад» зовёт через прокси. Они уходят
+// на локальный ASR-сервер (FastAPI + GigaAM) по тому же туннелю, что и
+// local-модель: {local.url}/asr/... -> cloudflared -> LiteLLM :8080
+// (pass-through) -> FastAPI :8090. Пути /asr/* в LiteLLM выбраны
+// намеренно: /v1/audio/transcriptions там уже занят встроенным
+// OpenAI-совместимым маршрутом, pass-through его не перекрывает. Ключ local из ai-config.php наружу не
+// отдаётся, клиентский Authorization не переносится. Пока ПК не отметился
+// живым (local_alive), сразу 503: приложение откатывается на системный STT.
+$asrRoutes = array(
+    '/ai/v1/audio/transcriptions' => array(
+        'upstream' => '/asr/transcribe',
+        'methods' => array('POST'),
+        'timeout' => 18,
+        'json' => false,
+    ),
+    '/ai/v1/audio/health' => array(
+        'upstream' => '/asr/health',
+        'methods' => array('GET'),
+        'timeout' => 6,
+        'json' => false,
+    ),
+    '/ai/v1/sync' => array(
+        'upstream' => '/asr/sync',
+        'methods' => array('POST'),
+        'timeout' => 12,
+        'json' => true,
+    ),
+    '/ai/v1/dataset/clip' => array(
+        'upstream' => '/asr/dataset/clip',
+        'methods' => array('POST'),
+        'timeout' => 20,
+        'json' => false,
+    ),
+    '/ai/v1/dataset/delete' => array(
+        'upstream' => '/asr/dataset/delete',
+        'methods' => array('POST'),
+        'timeout' => 10,
+        'json' => true,
+    ),
+);
+if (isset($asrRoutes[$path])) {
+    $route = $asrRoutes[$path];
+    $method = isset($_SERVER['REQUEST_METHOD']) ? $_SERVER['REQUEST_METHOD'] : '';
+    if (!in_array($method, $route['methods'], true)) {
+        header('Allow: ' . implode(', ', $route['methods']));
+        log_reject('asr', $path, 405, 'method_not_allowed');
+        respond_json(405, array('error' => 'method_not_allowed'));
+    }
+    if (!local_alive()) {
+        log_reject('asr', $path, 503, 'engine_inactive');
+        respond_json(503, array('error' => 'upstream_unavailable'));
+    }
+    $localCfg = engine_config('local');
+    if ($localCfg === null) {
+        log_reject('asr', $path, 503, 'config_invalid');
+        respond_json(503, array('error' => 'upstream_unavailable'));
+    }
+    $rate_token = rate_state_suffix();
+    $ip = client_ip();
+    if (rate_limited($ip, $rate_token)) {
+        header('Retry-After: 60');
+        log_reject('asr', $path, 429, 'rate_limited');
+        respond_json(429, array('error' => 'rate_limited'));
+    }
+    $raw = '';
+    if ($method === 'POST') {
+        $length = isset($_SERVER['CONTENT_LENGTH']) ? (int)$_SERVER['CONTENT_LENGTH'] : 0;
+        if ($length > MAX_BODY_BYTES) {
+            log_reject('asr', $path, 413, 'payload_too_large');
+            respond_json(413, array('error' => 'payload_too_large'));
+        }
+        $in = @fopen('php://input', 'r');
+        if ($in === false) {
+            log_reject('asr', $path, 413, 'body_unreadable');
+            respond_json(413, array('error' => 'payload_too_large'));
+        }
+        $raw = stream_get_contents($in, MAX_BODY_BYTES + 1);
+        fclose($in);
+        if ($raw === false || strlen($raw) > MAX_BODY_BYTES) {
+            log_reject('asr', $path, 413, 'payload_too_large');
+            respond_json(413, array('error' => 'payload_too_large'));
+        }
+    }
+    // JSON-маршрутам нужен корректный device_id: без него запрос всё равно
+    // бесполезен и не должен занимать туннель.
+    if ($route['json']) {
+        $decoded = json_decode($raw, true);
+        if (!is_array($decoded)
+            || !isset($decoded['device_id'])
+            || !preg_match('/^[0-9a-fA-F]{8,64}$/', (string)$decoded['device_id'])) {
+            log_reject('asr', $path, 400, 'bad_request');
+            respond_json(400, array('error' => 'bad_request'));
+        }
+    }
+    if (!function_exists('curl_init')) {
+        log_reject('asr', $path, 503, 'curl_extension_missing');
+        respond_json(503, array('error' => 'upstream_unavailable'));
+    }
+    $target = rtrim((string)$localCfg['url'], '/') . $route['upstream'];
+    $headers = array(
+        'Authorization: Bearer ' . $localCfg['key'],
+        'User-Agent: garant-proxy/1.0',
+        'Expect:',
+    );
+    if ($method === 'POST') {
+        $contentType = isset($_SERVER['CONTENT_TYPE']) ? trim((string)$_SERVER['CONTENT_TYPE']) : '';
+        if ($contentType !== '') {
+            $headers[] = 'Content-Type: ' . $contentType;
+        }
+    }
+    $ch = curl_init($target);
+    $opts = array(
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_TIMEOUT => (int)$route['timeout'],
+        CURLOPT_CONNECTTIMEOUT => CONNECT_TIMEOUT,
+        CURLOPT_SSL_VERIFYPEER => true,
+        CURLOPT_SSL_VERIFYHOST => 2,
+        CURLOPT_PROTOCOLS => CURLPROTO_HTTPS,
+        CURLOPT_HTTPHEADER => $headers,
+    );
+    if ($method === 'POST') {
+        $opts[CURLOPT_POST] = true;
+        $opts[CURLOPT_POSTFIELDS] = $raw;
+    }
+    curl_setopt_array($ch, $opts);
+    $started = microtime(true);
+    $body = curl_exec($ch);
+    $status = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    $err = curl_error($ch);
+    $errno = curl_errno($ch);
+    curl_close($ch);
+    $ms = (int)round((microtime(true) - $started) * 1000);
+    $bodySummary = ($status < 200 || $status >= 300) ? proxy_body_error_summary($body) : '';
+    proxy_log_meta('upstream', 'asr');
+    proxy_log_meta('engine', 'local');
+    if ($bodySummary !== '') {
+        // Разбираем сводку обратно в key=value, чтобы итоговая строка осталась
+        // в том же формате, что и остальные поля.
+        foreach (explode(' ', $bodySummary) as $part) {
+            $eq = strpos($part, '=');
+            if ($eq !== false) {
+                proxy_log_meta(substr($part, 0, $eq), substr($part, $eq + 1));
+            }
+        }
+    }
+    if ($err !== '') {
+        proxy_log_meta('err', $err);
+    }
+    if ($errno !== 0) {
+        proxy_log_meta('errno', $errno);
+    }
+    proxy_log(sprintf(
+        'upstream asr path=%s status=%d ms=%d bytes=%d ip=%s err=%s%s',
+        $path,
+        $status,
+        $ms,
+        ($body === false) ? 0 : strlen($body),
+        substr(sha1($ip), 0, 12),
+        $err === '' ? '-' : $err,
+        $bodySummary === '' ? '' : ' ' . $bodySummary
+    ));
+    if ($body === false || $status === 0) {
+        proxy_log_meta('error', 'upstream_unreachable');
+        respond_json(503, array('error' => 'upstream_unreachable'));
+    }
+    // 401/403 (неверный ключ LiteLLM) наружу отдаём как 503: клиент поймёт
+    // это как «сервер недоступен» и откатится на системный STT.
+    if ($status === 401 || $status === 403) {
+        proxy_log_meta('error', 'upstream_auth_failed');
+        respond_json(503, array('error' => 'upstream_unavailable'));
+    }
+    if ($status < 200 || $status >= 300) {
+        // Детали ошибок апстрима клиенту не отдаём (в них бывают пути и
+        // имена моделей); коды 400/413/422/429 сохраняют смысл для отладки.
+        $safeStatus = in_array($status, array(400, 413, 422, 429), true) ? $status : 502;
+        proxy_log_meta('error', 'asr_error');
+        respond_json($safeStatus, array('error' => 'asr_error'));
+    }
+    http_response_code(200);
+    header('Content-Type: application/json; charset=utf-8');
+    header('Cache-Control: no-store');
+    header('X-AI-Engine: local');
+    echo $body;
+    exit;
 }
 
 $engines = array(
@@ -1035,7 +1459,7 @@ $headers = array(
         // а с приписыванием локалки первым маршрутом стало бы ещё хуже. Легаси-
         // движок external с тремя маршрутами остаётся на старом дележаке.
         CURLOPT_TIMEOUT => (count($routes) === 1 && !isset($route['budget']))
-            ? engine_timeout($engine)
+            ? engine_timeout($engine, $task)
             : (isset($route['budget'])
                 ? (int)$route['budget']
                 : route_timeout($tried, count($routes))),
@@ -1055,12 +1479,32 @@ $headers = array(
     $errno = curl_errno($ch);
     curl_close($ch);
     $ms = (int)round((microtime(true) - $started) * 1000);
+    $bodySummary = ($status === 200) ? '' : proxy_body_error_summary($body);
+    proxy_log_unset(array('err', 'errno', 'err_code', 'err_type', 'err_msg', 'err_raw', 'detail', 'msg', 'error'));
+    proxy_log_meta('engine', $engine);
+    proxy_log_meta('task', $task);
+    proxy_log_meta('result_engine', isset($route['engine']) ? (string)$route['engine'] : '');
+    if ($error !== '') {
+        proxy_log_meta('err', $error);
+    }
+    if ($errno !== 0) {
+        proxy_log_meta('errno', $errno);
+    }
+    if ($bodySummary !== '') {
+        foreach (explode(' ', $bodySummary) as $part) {
+            $eq = strpos($part, '=');
+            if ($eq !== false) {
+                proxy_log_meta(substr($part, 0, $eq), substr($part, $eq + 1));
+            }
+        }
+    }
 
-    error_log(sprintf(
-        'ai_proxy try=%d/%d engine=%s task=%s model=%s host=%s ip=%s status=%d ms=%d bytes=%d err=%s',
+    proxy_log(sprintf(
+        'try=%d/%d engine=%s route_engine=%s task=%s model=%s host=%s ip=%s status=%d ms=%d bytes=%d err=%s%s',
         $tried,
         count($routes),
         $engine,
+        isset($route['engine']) ? (string)$route['engine'] : '-',
         $task,
         $route['model'],
         $route['host'],
@@ -1068,7 +1512,8 @@ $headers = array(
         $status,
         $ms,
         ($body === false) ? 0 : strlen($body),
-        $error === '' ? '-' : $error
+        $error === '' ? '-' : $error,
+        $bodySummary === '' ? '' : ' ' . $bodySummary
     ));
 
     // Не чаще одного раза на провайдера за проход: первая неудача ставит его на
@@ -1094,11 +1539,13 @@ $headers = array(
     // только один модельный бэкенд, и следующая модель того же хоста обязана
     // быть опрошена.
     if ($body !== false && $status === 200) {
-        error_log(sprintf(
-            'ai_proxy upstream_error_envelope engine=%s model=%s host=%s',
+        $envelopeSummary = proxy_body_error_summary($body);
+        proxy_log(sprintf(
+            'upstream_error_envelope engine=%s model=%s host=%s%s',
             isset($route['engine']) ? (string)$route['engine'] : '',
             $route['model'],
-            $route['host']
+            $route['host'],
+            $envelopeSummary === '' ? '' : ' ' . $envelopeSummary
         ));
         $lastStatus = 200;
         $body = false;
@@ -1135,8 +1582,8 @@ $headers = array(
         && $errno === 28
         && $ms >= (int)engine_timeout('local') * 1000 - 2000;
     if ($slowLocalTimeout) {
-        error_log(sprintf(
-            'ai_proxy local_slow_no_cooldown host=%s ms=%d',
+        proxy_log(sprintf(
+            'local_slow_no_cooldown host=%s ms=%d',
             $route['host'],
             $ms
         ));
@@ -1144,8 +1591,8 @@ $headers = array(
     if (!$hostFailed && !$slowLocalTimeout && !in_array($status, array(400, 404, 422), true)) {
         $seenFailedHosts[$route['host']] = true;
         provider_mark_failure($route['host']);
-        error_log(sprintf(
-            'ai_proxy provider_cooling host=%s status=%d ms=%d cooldown=%d',
+        proxy_log(sprintf(
+            'provider_cooling host=%s status=%d ms=%d cooldown=%d',
             $route['host'],
             $status,
             $ms,
@@ -1166,6 +1613,7 @@ if (!function_exists('curl_init')) {
 }
 
 if ($body === false || $status === 0) {
+    proxy_log_meta('error', 'upstream_unreachable');
     respond_json(503, array('error' => 'upstream_unreachable'));
 }
 
@@ -1173,6 +1621,7 @@ if ($body === false || $status === 0) {
 // «неверный ключ» про наш сервер, хотя со стороны пользователя всё верно.
 // 503 переводится в «занято» и уводит цепочку на второй движок.
 if ($status === 401 || $status === 403) {
+    proxy_log_meta('error', 'upstream_auth_failed');
     $status = 503;
 }
 
@@ -1207,6 +1656,7 @@ if ($status === 200) {
     // Пустое тело при 200 — клиент тихо получил бы 'empty' с ретраем и
     // разжёг бы фолбэк по кругу. Это ошибка апстрима, а не клиента: 502.
     if (trim($body) === '') {
+        proxy_log_meta('error', 'upstream_empty');
         respond_json(502, array('error' => 'upstream_empty'));
     }
     $decoded = json_decode($body, true);
@@ -1220,6 +1670,7 @@ if ($status === 200) {
     // Разбор не удался или content нет — подменять тело своим нельзя: клиент
     // получил бы правдоподобный JSON без результата. 502 честнее.
     if (!is_string($content) && !is_array($content)) {
+        proxy_log_meta('error', 'upstream_malformed');
         respond_json(502, array('error' => 'upstream_malformed'));
     }
     $minimal = json_encode(
@@ -1227,10 +1678,14 @@ if ($status === 200) {
         JSON_UNESCAPED_UNICODE
     );
     if (!is_string($minimal) || $minimal === '') {
+        proxy_log_meta('error', 'upstream_malformed');
         respond_json(502, array('error' => 'upstream_malformed'));
     }
+    proxy_log_meta('result_engine', $servedEngine);
+    proxy_log_meta('channel', $servedLabel);
     echo $minimal;
 } else {
+    proxy_log_meta('error', 'upstream_unavailable');
     echo json_encode(array('error' => 'upstream_unavailable'));
 }
 exit;
