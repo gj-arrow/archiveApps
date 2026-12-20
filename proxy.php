@@ -247,30 +247,39 @@ const CONNECT_TIMEOUT = 8;
 // Запас до потолка приложения — на пересборку тела и передачу ответа.
 //
 // Ключ здесь — имя движка, а не его позиция в цепочке. Порядок цепочки
-// держит путь /ai/v1 и ЗАВИСИТ ОТ ЗАДАЧИ (см. $chainEngines ниже):
-// image — local -> opencode -> openrouter, text — openrouter -> opencode ->
-// local. Перестановка движков трогает только тернарник там же.
+// держит путь /ai/v1 и ЗАВИСИТ ОТ ЗАДАЧИ:
+// image — local -> opencode -> openrouter; text — openrouter (25 с), повтор
+// openrouter (25 с), затем opencode (10 с) в общем бюджете 60 с.
+// Перестановка движков трогает только сборку фаз ниже.
 //
 // Числа держатся в паре с потолком RecognitionService.overallTimeout:
 // сумма ENGINE_TIMEOUT (13+43+13 = 69) + запас 11 с = 80. Поднять одно молча
 // нельзя — приложение срежет ответ раньше, чем прокси его отдаст.
-// Текстовая задача (task=text): openrouter получает 30 с (TEXT_OPENROUTER_TIMEOUT) —
-// ровно потолок клиента (CallAnalyzer.timeout), чтобы не менять его код.
+//
+// Текстовая задача (task=text): общий бюджет TEXT_TOTAL_TIMEOUT = 60 с,
+// клиент Recall ждёт 70 с (потолок §4.2 ≤ 70 с). Схема: первая попытка
+// openrouter 25 с, при неудаче повтор туда же ещё 25 с, затем opencode
+// на оставшиеся 10 с. Повтор нужен, потому что :free-пул OpenRouter бывает
+// занят или отвечает таймаутом; две попытки подряд переживают одиночный
+// сбой, не отдавая запрос в opencode с его десятью секундами.
+//
 // Делёж route_timeout на боевые движки больше не действует: build_routes()
-// везёт 'budget' => engine_timeout($engine, $task) в каждом маршруте, и именно
-// его CURLOPT_TIMEOUT и берёт. Поэтому цепочка моделей внутри одного
-// движка (models[] в ai-config.php) даёт полный бюджет каждой попытке, и
-// добавлять модели можно без ущерба для первой - как и сделано в 2026-10.
+// везёт 'budget' => engine_timeout($engine, $task) в каждом маршруте, а
+// фазы текстовой задачи дополнительно ограничены общим дедлайном.
+// Поэтому цепочка моделей внутри одного движка (models[] в ai-config.php)
+// даёт модели остаток бюджета фазы, и добавлять модели можно без ущерба
+// для первой - как и сделано в 2026-10.
 //
 // Что реально стоит помнить: бюджет на движок, не на запрос. Павший хост
 // съедает его один раз и уходит в паузу, а отказ уровня модели приходит
 // как 400 и паузу не ставит - такие попытки дешёвые. Длинная цепочка
 // опасна только если залипает на каждом маршруте по полному бюджету.
 const ENGINE_TIMEOUT = array('local' => 13, 'opencode' => 43, 'openrouter' => 13);
-// Бюджет openrouter для текстовой задачи (task=text): на длинных расшифровках
-// бесплатные модели не укладываются в 13 с распознавания, но должны влезать
-// в клиентский таймаут 30 с без правок приложения.
-const TEXT_OPENROUTER_TIMEOUT = 30;
+// Бюджет текстовой задачи и слайсы её фаз: openrouter 25 с + повтор
+// openrouter 25 с + opencode 10 с = 60 с.
+const TEXT_TOTAL_TIMEOUT = 60;
+const TEXT_OPENROUTER_TIMEOUT = 25;
+const TEXT_OPENCODE_TIMEOUT = 10;
 // Запасной список бесплатных диалоговых моделей openrouter для текстовой
 // задачи (флаг task=text в теле запроса, см. provider_models). Диалоговому
 // приложению хватит :free, распознаванию нужны зрячие модели из 'models'.
@@ -579,9 +588,8 @@ function engine_config($engine) {
  * существующие приложения) идёт по 'models': там зрячие модели, отобранные
  * под чеки. Текстовая задача (task=text — диалоговые приложения) сначала
  * смотрит 'models_text', если он задан; движку openrouter без 'models_text'
- * подставляется запасной список бесплатных моделей: openrouter в цепочке
- * последний и служит текстовым приложениям резервом, а платить за диалог
- * платным резервом из 'models' не нужно.
+ * подставляется запасной список бесплатных моделей: для текста openrouter —
+ * основной движок, и платить за диалог платным резервом из 'models' не нужно.
  *
  * @return array непустой список имён моделей или пустой массив, если
  *              провайдер моделей не задал вовсе.
@@ -606,7 +614,7 @@ function provider_models($p, $engine, $task) {
     return array();
 }
 
-function build_routes($engine, $task) {
+function build_routes($engine, $task, $ignoreCooldown = false) {
     // Недоступный движок не строит маршрутов вообще: цепочка идёт дальше,
     // не тратя ни секунды на сеть.
     if (engine_inactive($engine)) {
@@ -664,8 +672,14 @@ function build_routes($engine, $task) {
         // паузе. Пауза на провайдера, а не на модель: если хост лежит, то лежат
         // все его модели, и перебирать их бессмысленно - это и есть те самые
         // лишние таймауты.
+        //
+        // Текстовая цепочка обходит паузу ($ignoreCooldown): у неё жёсткий
+        // план фаз 25+25+10, и пропуск openrouter из-за прошлой паузы отменил
+        // бы весь её смысл. Распознавание (image) паузу уважает как раньше.
         $cooling = false;
-        provider_in_cooldown($host, $cooling);
+        if (!$ignoreCooldown) {
+            provider_in_cooldown($host, $cooling);
+        }
         // Провайдер на паузе и провайдер всего один: идти к нему нельзя, иначе
         // пауза не сэкономит ничего. У боевых движков провайдер ровно один, и
         // прежнее array($models[0]) для них было полным маршрутом — то есть
@@ -747,17 +761,17 @@ function build_routes($engine, $task) {
 }
 
 /**
- * Бюджет на одну попытку. Клиент ждёт 30 секунд, поэтому суммарно цепочка
- * обязана в них уложиться: первый маршрут получает большую часть, каждый
- * следующий - тем меньше, а последнему оставляем хотя бы пару секунд на то,
- * чтобы успеть вернуть клиенту хоть какой-то внятный статус.
+ * Бюджет на одну попытку для маршрутов без собственного 'budget' (легаси-
+ * дележ). Боевые движки получают свой 'budget' в build_routes(), а фазы
+ * текстовой цепочки дополнительно ограничены общим дедлайном, поэтому сюда
+ * не попадают.
  */
 function route_timeout($attempt, $total) {
     if ($total <= 1) {
         return UPSTREAM_TIMEOUT;
     }
-    // Клиент ждёт responseTimeout (30с), поэтому сумма таймаутов всей цепочки
-    // обязана в него уложиться с запасом на передачу ответа.
+    // Дележ оставлен для легаси-цепочек: сумма таймаутов обязана уложиться
+    // в клиентский лимит с запасом на передачу ответа.
     //
     // Доли не равные: основной провайдер отвечает чаще и медленнее (замеры
     // opencode давали от 4 до 23 секунд), поэтому он получает двойную долю.
@@ -782,15 +796,39 @@ function route_timeout($attempt, $total) {
 /**
  * Бюджет движка с одним маршрутом. Неизвестный движок — полный
  * UPSTREAM_TIMEOUT: лучше лишний шанс, чем ложное «всё недоступно».
+ *
+ * Текстовая задача получает свои слайсы: openrouter 25 с на попытку (повтор
+ * даёт фаза цепочки), opencode 10 с. Остальные движки (local) сохраняют
+ * ENGINE_TIMEOUT.
  */
 function engine_timeout($engine, $task = 'image') {
-    if ((string)$task === 'text' && (string)$engine === 'openrouter') {
-        return (int)TEXT_OPENROUTER_TIMEOUT;
+    if ((string)$task === 'text') {
+        if ((string)$engine === 'openrouter') {
+            return (int)TEXT_OPENROUTER_TIMEOUT;
+        }
+        if ((string)$engine === 'opencode') {
+            return (int)TEXT_OPENCODE_TIMEOUT;
+        }
     }
     if (isset(ENGINE_TIMEOUT[$engine])) {
         return (int)ENGINE_TIMEOUT[$engine];
     }
     return UPSTREAM_TIMEOUT;
+}
+
+/**
+ * Сколько целых секунд ещё осталось до дедлайна (null — дедлайна нет).
+ * Округление вверх: при старте фазы ровно у границы floor съел бы секунду
+ * и превратил бы «оставшиеся 10 с» opencode в 9 с из-за миллисекунд,
+ * потраченных на предыдущие фазы. Дробный хвост в доли секунды сверх
+ * бюджета безопасен — клиент ждёт 70 с при цепочке 60 с.
+ */
+function deadline_seconds_left($deadline) {
+    if ($deadline === null) {
+        return null;
+    }
+    $left = (int)ceil((float)$deadline - microtime(true));
+    return ($left > 0) ? $left : 0;
 }
 
 function client_ip() {
@@ -1343,8 +1381,9 @@ if (!is_array($incoming) || !isset($incoming['messages'])
 // интервьюер-биограф), всё прочее — отсутствующий флаг, 'image', мусор —
 // прежнее поведение распознавания. По умолчанию image, чтобы существующие
 // приложения, о флаге не знающие, продолжали работать как раньше. Флаг
-// влияет только на выбор моделей (provider_models): цепочка движков одна.
-// Наверх апстриму флаг не переносится — тело пересобирается из messages.
+// влияет на выбор моделей (provider_models) и на фазы текстовой цепочки
+// (см. ниже). Наверх апстриму флаг не переносится — тело пересобирается
+// из messages.
 $task = (isset($incoming['task']) && $incoming['task'] === 'text') ? 'text' : 'image';
 
 // Цепочка движков единого пути: прокси сам обходит движки по очереди.
@@ -1353,19 +1392,14 @@ $task = (isset($incoming['task']) && $incoming['task'] === 'text') ? 'text' : 'i
 // Порядок зависит от задачи. Распознаванию (image) нужен порядок
 // local -> opencode -> openrouter: зрячие отобранные модели живут там,
 // а openrouter в конце — как резерв ($models у него платный).
-// Текстовой задаче (task=text) openrouter ставится ПЕРВЫМ: у него для
-// текста уже есть свой бесплатный список (models_text, см. provider_models
-// и ai-config.php), проверенный живьём по русскому диалоговому промпту —
-// автороутинг отвечает за ~1.5 с. Платить локалке и opencode лишние
-// секунды/нагрузку за то, что решает бесплатная модель, незачем; эти
-// движки остаются запасом, если у openrouter не нашлось живого бэкенда
-// (:free-пул бывает занят, 429). Флаг на апстрим не переносится — он
-// влияет только на порядок и на выбор моделей.
-$chainEngines = ($engine === 'chain')
-    ? ((string)$task === 'text'
-        ? array('openrouter', 'opencode', 'local')
-        : array('local', 'opencode', 'openrouter'))
-    : array($engine);
+// Текстовой задаче (task=text) в едином пути отведён общий бюджет 60 с,
+// разбитый на фазы: openrouter 25 с, повтор openrouter 25 с (если первая
+// попытка не удалась), затем opencode 10 с. Повтор openrouter нужен, потому
+// что :free-пул бывает занят или отвечает таймаутом: две попытки переживают
+// одиночный сбой, не отдавая запрос в opencode с его десятью секундами.
+// Флаг task на апстрим не переносится — он влияет только на выбор моделей
+// и на разбиение бюджета.
+$isTextChain = ($engine === 'chain' && (string)$task === 'text');
 // Тело пересобирается: messages берём у клиента (там промпт и фото), а модель
 // и лимиты — свои, по каждому маршруту. Клиент не может подсунуть дорогую
 // модель или поднять max_tokens. Заголовок Authorization клиента не
@@ -1382,14 +1416,72 @@ $outgoing = array(
     'max_tokens' => 20000,
 );
 
-// Маршруты движков цепочки, по порядку. Недоступный движок маршрутов не
+// Маршруты и фазы цепочки, по порядку. Недоступный движок маршрутов не
 // строит: build_routes возвращает пусто, и цепочка идёт дальше, не тратя
 // ни секунды на сеть.
+//
+// Фазы нужны текстовой задаче: каждая задаёт свой слайс общего бюджета,
+// а маршруты openrouter строятся один раз и переиспользуются в фазе повтора.
+// Пауза, поставленная неудачей первой попытки, действует на следующие
+// запросы, но не должна выкидывать хост из ретрая в этой же обработке.
+$routePhases = array();
+$globalDeadline = null;
+if ($isTextChain) {
+    // Страховка от дефолтного max_execution_time=30 с на шаред-хостинге:
+    // текстовая цепочка легально живёт до 60 с. Если хостинг запрещает
+    // менять лимит, вызов тихо вернёт false.
+    @set_time_limit((int)TEXT_TOTAL_TIMEOUT + 10);
+    $globalDeadline = microtime(true) + (int)TEXT_TOTAL_TIMEOUT;
+    $openrouterRoutes = build_routes('openrouter', $task, true);
+    $opencodeRoutes = build_routes('opencode', $task, true);
+    if (!empty($openrouterRoutes)) {
+        $routePhases[] = array(
+            'name' => 'openrouter',
+            'routes' => $openrouterRoutes,
+            'budget' => (int)TEXT_OPENROUTER_TIMEOUT,
+        );
+        $routePhases[] = array(
+            'name' => 'openrouter_retry',
+            'routes' => $openrouterRoutes,
+            'budget' => (int)TEXT_OPENROUTER_TIMEOUT,
+        );
+    }
+    if (!empty($opencodeRoutes)) {
+        $routePhases[] = array(
+            'name' => 'opencode',
+            'routes' => $opencodeRoutes,
+            'budget' => (int)TEXT_OPENCODE_TIMEOUT,
+        );
+    }
+} else {
+    $chainEngines = ($engine === 'chain')
+        ? array('local', 'opencode', 'openrouter')
+        : array($engine);
+    $routes = array();
+    foreach ($chainEngines as $subEngine) {
+        foreach (build_routes($subEngine, $task) as $route) {
+            $routes[] = $route;
+        }
+    }
+    if (!empty($routes)) {
+        $routePhases[] = array(
+            'name' => 'chain',
+            'routes' => $routes,
+            'budget' => 0,
+        );
+    }
+}
+
 $routes = array();
-foreach ($chainEngines as $subEngine) {
-    foreach (build_routes($subEngine, $task) as $route) {
+$phaseIndex = 0;
+foreach ($routePhases as $phase) {
+    foreach ($phase['routes'] as $route) {
+        $route['phase'] = (string)$phase['name'];
+        $route['phase_index'] = $phaseIndex;
+        $route['phase_budget'] = (int)$phase['budget'];
         $routes[] = $route;
     }
+    $phaseIndex++;
 }
 if (empty($routes)) {
     log_reject($engine, $path, 503, 'no_routes task=' . $task);
@@ -1409,14 +1501,90 @@ $servedLabel = '';
 // Отдаётся клиенту заголовком X-AI-Engine — приложение по нему различает
 // движки в логах.
 $servedEngine = '';
-// Хосты, уже провалившиеся в этом проходе: их модели больше не опрашиваем.
+// Хосты, провалившиеся в текущей фазе. Для image-цепочки это запрет
+// опрашивать остальные модели хоста в этом проходе; для текстовой —
+// только отметка «хост уже наказан» (чтобы не дублировать provider_cooling).
+// Сбрасывается на границе фаз, чтобы повтор openrouter снова попробовал
+// тот же хост: первая неудача ставит его на паузу для следующих запросов,
+// но не должна отменять ретрай внутри этого же.
 $seenFailedHosts = array();
+// Хосты, отвергшие ключ (401/403): их не повторяем ни в этой, ни в
+// следующих фазах — ключ тот же, результат будет тот же.
+$authFailedHosts = array();
+$currentPhaseIndex = -1;
+$phaseDeadline = null;
+$phaseName = '';
 
 foreach ($routes as $route) {
-    if (isset($seenFailedHosts[$route['host']])) {
+    if ((int)$route['phase_index'] !== $currentPhaseIndex) {
+        $currentPhaseIndex = (int)$route['phase_index'];
+        $phaseName = (string)$route['phase'];
+        $seenFailedHosts = array();
+        $phaseBudget = (int)$route['phase_budget'];
+        $phaseDeadline = ($phaseBudget > 0) ? (microtime(true) + $phaseBudget) : null;
+    }
+    // Общий дедлайн текстовой цепочки: 25 + 25 + 10 = 60 с. Проверяем до
+    // попытки: если бюджет исчерпан, дальше не идём и возвращаем 503.
+    if ($globalDeadline !== null && deadline_seconds_left($globalDeadline) <= 0) {
+        proxy_log(sprintf(
+            'text_budget_exhausted phase=%s tried=%d/%d',
+            $phaseName,
+            $tried,
+            count($routes)
+        ));
+        break;
+    }
+    // Слайс фазы кончился (например, первая модель openrouter съела все 25 с) —
+    // следующие маршруты этой фазы пропускаем; следующая фаза получит свой
+    // свежий слайс, если общий дедлайн ещё жив.
+    if ($phaseDeadline !== null && deadline_seconds_left($phaseDeadline) <= 0) {
         continue;
     }
-    $tried++;
+    if (isset($authFailedHosts[$route['host']])) {
+        continue;
+    }
+    // Для текстовой цепочки падение одной модели не выключает остальные
+    // модели того же хоста в этой фазе: суммарное время фазы всё равно
+    // ограничено её слайсом 25 с, а следующая модель может быть доступна.
+    // Для image-цепочки прежнее правило «один хост — одна попытка за проход»
+    // сохранено.
+    if (!$isTextChain && isset($seenFailedHosts[$route['host']])) {
+        continue;
+    }
+    // Бюджет попытки: свой у маршрута, легаси-дележ — у цепочки без бюджета.
+    // Для текстовой цепочки он дополнительно урезается остатком слайса фазы
+    // и общим дедлайном 60 с. Первая модель фазы получает полный слайс:
+    // если она ответит быстро, остаток достанется следующим моделям цепочки.
+    $attemptNumber = $tried + 1;
+    $attemptTimeout = (count($routes) === 1 && !isset($route['budget']))
+        ? (int)engine_timeout($engine, $task)
+        : (isset($route['budget'])
+            ? (int)$route['budget']
+            : route_timeout($attemptNumber, count($routes)));
+    if ($phaseDeadline !== null) {
+        $phaseLeft = deadline_seconds_left($phaseDeadline);
+        if ($phaseLeft <= 0) {
+            continue;
+        }
+        $attemptTimeout = min($attemptTimeout, $phaseLeft);
+    }
+    if ($globalDeadline !== null) {
+        $globalLeft = deadline_seconds_left($globalDeadline);
+        if ($globalLeft <= 0) {
+            proxy_log(sprintf(
+                'text_budget_exhausted phase=%s tried=%d/%d',
+                $phaseName,
+                $tried,
+                count($routes)
+            ));
+            break;
+        }
+        $attemptTimeout = min($attemptTimeout, $globalLeft);
+    }
+    if ($attemptTimeout < 1) {
+        continue;
+    }
+    $tried = $attemptNumber;
     $outgoing['model'] = $route['model'];
     // num_ctx едет с маршрутом, а не выводится из $engine: маршрутом на шаге
     // opencode может быть локальный провайдер. Ставим и убираем явно, иначе
@@ -1458,11 +1626,7 @@ $headers = array(
         // к одному боевому движку: он резал opencode до 12 с при живых 20-26,
         // а с приписыванием локалки первым маршрутом стало бы ещё хуже. Легаси-
         // движок external с тремя маршрутами остаётся на старом дележаке.
-        CURLOPT_TIMEOUT => (count($routes) === 1 && !isset($route['budget']))
-            ? engine_timeout($engine, $task)
-            : (isset($route['budget'])
-                ? (int)$route['budget']
-                : route_timeout($tried, count($routes))),
+        CURLOPT_TIMEOUT => $attemptTimeout,
         CURLOPT_CONNECTTIMEOUT => CONNECT_TIMEOUT,
         CURLOPT_SSL_VERIFYPEER => true,
         CURLOPT_SSL_VERIFYHOST => 2,
@@ -1500,12 +1664,13 @@ $headers = array(
     }
 
     proxy_log(sprintf(
-        'try=%d/%d engine=%s route_engine=%s task=%s model=%s host=%s ip=%s status=%d ms=%d bytes=%d err=%s%s',
+        'try=%d/%d engine=%s route_engine=%s task=%s phase=%s model=%s host=%s ip=%s status=%d ms=%d bytes=%d err=%s%s',
         $tried,
         count($routes),
         $engine,
         isset($route['engine']) ? (string)$route['engine'] : '-',
         $task,
+        $phaseName,
         $route['model'],
         $route['host'],
         substr(sha1($ip), 0, 12),
@@ -1516,9 +1681,9 @@ $headers = array(
         $bodySummary === '' ? '' : ' ' . $bodySummary
     ));
 
-    // Не чаще одного раза на провайдера за проход: первая неудача ставит его на
-    // паузу, и следующие его модели в этом же проходе опрашивать нельзя,
-    // иначе цепочка съест весь бюджет на один лежащий хост.
+    // Для текстовой цепочки seenFailedHosts внутри фазы — только отметка
+    // «хост уже наказан» (не дублировать provider_cooling), а не запрет
+    // опрашивать следующие модели этого хоста в той же фазе.
     $hostFailed = isset($seenFailedHosts[$route['host']]) ? $seenFailedHosts[$route['host']] : false;
 
     // Успех - и дальше не идём. 200 означает, что цепочка моделей этого
@@ -1559,6 +1724,7 @@ $headers = array(
     // у других движков свои ключи, и им этот провал нипочём.
     if ($status === 401 || $status === 403) {
         $seenFailedHosts[$route['host']] = true;
+        $authFailedHosts[$route['host']] = true;
         $body = false;
         $status = 0;
         continue;

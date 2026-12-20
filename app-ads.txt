@@ -2464,3 +2464,13 @@ videoheroes.tv, 212428, RESELLER, 064bc410192443d8
 video.unrulymedia.com, 475093422, RESELLER
 rubiconproject.com, 27714, RESELLER, 0bfd66d529a55807
 rubiconproject.com, 23876, RESELLER, 0bfd66d529a55807
+multibrain.tech,20888,RESELLER
+pubmatic.com, 164524, RESELLER, 5d62403b186f2ace
+rubiconproject.com, 24956, RESELLER, 0bfd66d529a55807
+pubnative.net, 1009429,RESELLER, d641df8625486a7b
+smaato.com, 1100054466,RESELLER, 07bcf65f187117b4
+global.e.mi.com, 441, RESELLER
+pubnative.net, 1018531, RESELLER, d641df8625486a7b
+sharethrough.com, 4782, RESELLER, d53b998a7bd4ecd2
+sharethrough.com, 5407, RESELLER, 060d053dcf45cbf3
+genieesspv.jp, s39, RESELLER
