@@ -468,7 +468,12 @@ html[lang="en"] [data-lang="ru"]{display:none !important}
   .logo small{font-size:11px}
   .nav-links{margin-left:0;flex:1 1 100%;gap:6px;flex-wrap:wrap;justify-content:center}
   .nav-links a{flex:0 0 auto;min-height:44px;display:flex;align-items:center;justify-content:center;text-align:center;padding:10px 14px;font-size:13px;white-space:nowrap;border-radius:99px}
+  /* На мобильном переключатель не наезжает на логотип: в шапке без ссылок
+     (главная и общая шапка) он справа в первой строке, как и раньше, а в
+     ручных шапках со ссылками — отдельной строкой в потоке под ними. */
   .lang-switch{position:absolute;top:14px;right:18px;margin:0}
+  .nav-links ~ .lang-switch{position:static;flex:0 0 auto;margin-left:auto}
+  .logo + .nav-links ~ .lang-switch{flex:0 0 auto;margin:0 auto}
 
   .hero{padding:4px 0 24px}
   h1{font-size:clamp(30px,8.4vw,38px)}

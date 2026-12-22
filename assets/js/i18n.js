@@ -94,8 +94,35 @@
   // Кнопки живут в шапке. Разметку страниц не трогаем: один скрипт на все
   // страницы сам добавляет переключатель в .nav, поэтому новая страница
   // получает его одним <script>, без копипасты кнопок.
-  function buildSwitch() {
+  //
+  // Шапка бывает двух видов: общая из layout.js (плейсхолдер #site-header,
+  // у которого есть только логотип) и старая ручная разметка <header class="site">
+  // в юридических страницах. Переключатель нужен в обеих, поэтому ищем любую
+  // header.site .nav, а не только общую. Если header.site на странице нет
+  // вовсе (например, добавили новый документ без шапки), собираем минимальную
+  // шапку с логотипом сами — выбор языка должен быть всегда.
+  function headerNav() {
     var nav = document.querySelector('header.site .nav');
+    if (nav) return nav;
+    var header = document.createElement('header');
+    header.className = 'site';
+    header.innerHTML = '<div class="wrap nav"><a class="logo" href="' + rootFromPage() + 'index.html">' +
+      '<span class="logo-mark">AT</span><span>AppCreatorsTechnoLab<small>' +
+      '<span data-lang="ru">сборник приложений</span><span data-lang="en">app collection</span>' +
+      '</small></span></a></div>';
+    var main = document.querySelector('main');
+    if (main && main.parentNode) main.parentNode.insertBefore(header, main);
+    else document.body.insertBefore(header, document.body.firstChild);
+    return header.querySelector('.nav');
+  }
+
+  // Корень сайта для минимальной шапки: страница лежит в /apps/<slug>/ или в корне.
+  function rootFromPage() {
+    return /\/apps\/[^/]+\//.test(location.pathname) ? '../../' : '';
+  }
+
+  function buildSwitch() {
+    var nav = headerNav();
     if (!nav || nav.querySelector('.lang-switch')) return;
     var box = document.createElement('div');
     box.className = 'lang-switch';
